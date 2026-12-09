@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>임시 웹 게시판</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="site-header">
+      <div class="container header-inner">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">📋</div>
+          <div>
+            <h1 class="brand-title">임시 웹 게시판</h1>
+            <p class="brand-subtitle">Google Drive &amp; Sheets 기반 자료 공유 게시판</p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span id="adminBadge" class="admin-badge hidden">관리자 모드</span>
+          <button id="refreshBtn" class="btn btn-ghost" type="button" title="새로고침">
+            새로고침
+          </button>
+          <button id="adminAuthBtn" class="btn btn-outline" type="button">
+            관리자 로그인
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container main-content">
+      <section class="toolbar" aria-label="게시판 도구 모음">
+        <div class="search-box">
+          <label for="searchInput" class="sr-only">게시글 검색</label>
+          <input
+            id="searchInput"
+            type="search"
+            placeholder="제목, 내용, 첨부파일명으로 검색..."
+            autocomplete="off"
+          />
+        </div>
+        <div id="adminToolbarActions" class="admin-toolbar hidden">
+          <button id="openCategoryModalBtn" class="btn btn-outline" type="button">
+            카테고리 관리
+          </button>
+          <button id="openWriteModalBtn" class="btn btn-primary" type="button">
+            + 글쓰기
+          </button>
+        </div>
+      </section>
+
+      <nav class="category-bar" aria-label="카테고리 필터">
+        <div id="categoryList" class="category-pills"></div>
+        <span id="postCountText" class="post-count"></span>
+      </nav>
+
+      <section class="board-section" aria-label="게시글 목록">
+        <div id="loadingState" class="loading-state">
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+          <div class="skeleton-card"></div>
+        </div>
+
+        <div id="emptyState" class="empty-state hidden">
+          <p class="empty-title">표시할 게시글이 없습니다.</p>
+          <p class="empty-desc">검색어 또는 카테고리를 변경해 보세요.</p>
+        </div>
+
+        <div id="postList" class="post-list"></div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container">
+        <p>최대 100MB 파일 첨부 지원 · Google Drive &amp; Apps Script 연동</p>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 게시글 상세 모달 -->
+  <div id="detailModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div class="detail-meta-top">
+          <span id="detailCategory" class="category-tag"></span>
+          <span id="detailDate" class="detail-date"></span>
+        </div>
+        <button class="modal-close" type="button" data-close="detailModal" aria-label="닫기">&times;</button>
+      </div>
+      <div class="modal-body">
+        <h2 id="detailTitle" class="detail-title"></h2>
+        <div id="detailContent" class="detail-content"></div>
+
+        <div id="detailAttachmentBox" class="attachment-card hidden">
+          <div class="attachment-info">
+            <span class="attachment-icon" aria-hidden="true">📎</span>
+            <div>
+              <div class="attachment-label">첨부파일</div>
+              <div id="detailFileName" class="attachment-name"></div>
+            </div>
+          </div>
+          <a
+            id="detailDownloadLink"
+            class="btn btn-primary btn-sm"
+            href="#"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            다운로드
+          </a>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="deletePostBtn" class="btn btn-danger hidden" type="button">
+          게시글 삭제
+        </button>
+        <button class="btn btn-outline" type="button" data-close="detailModal">
+          닫기
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 관리자 로그인 모달 -->
+  <div id="loginModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="loginModalTitle">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h2 id="loginModalTitle" class="modal-title">관리자 로그인</h2>
+        <button class="modal-close" type="button" data-close="loginModal" aria-label="닫기">&times;</button>
+      </div>
+      <form id="loginForm">
+        <div class="modal-body">
+          <div class="form-group">
+            <label for="adminPasswordInput">관리자 비밀번호</label>
+            <input
+              id="adminPasswordInput"
+              type="password"
+              placeholder="비밀번호를 입력하세요"
+              required
+              autocomplete="current-password"
+            />
+          </div>
+          <p id="loginError" class="form-error hidden"></p>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-outline" type="button" data-close="loginModal">취소</button>
+          <button id="loginSubmitBtn" class="btn btn-primary" type="submit">로그인</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 글쓰기 모달 -->
+  <div id="writeModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="writeModalTitle">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2 id="writeModalTitle" class="modal-title">새 게시글 작성</h2>
+        <button class="modal-close" type="button" data-close="writeModal" aria-label="닫기">&times;</button>
+      </div>
+      <form id="writeForm">
+        <div class="modal-body">
+          <div class="form-row">
+            <div class="form-group">
+              <label for="postCategorySelect">카테고리</label>
+              <select id="postCategorySelect" required></select>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="postTitleInput">제목</label>
+            <input
+              id="postTitleInput"
+              type="text"
+              placeholder="게시글 제목을 입력하세요"
+              maxlength="200"
+              required
+            />
+          </div>
+
+          <div class="form-group">
+            <label for="postContentInput">내용</label>
+            <textarea
+              id="postContentInput"
+              rows="6"
+              placeholder="내용을 입력하세요"
+            ></textarea>
+          </div>
+
+          <div class="form-group">
+            <label for="postFileInput">첨부파일 (선택, 최대 100MB)</label>
+            <div id="fileDropZone" class="file-drop-zone">
+              <input id="postFileInput" type="file" />
+              <div class="file-drop-text">
+                <strong>파일 선택</strong> 또는 이곳으로 드래그하세요 (최대 100MB)
+              </div>
+              <div id="selectedFileInfo" class="selected-file hidden">
+                <span id="selectedFileName"></span>
+                <button id="clearFileBtn" class="btn-link" type="button">제거</button>
+              </div>
+            </div>
+            <p id="fileError" class="form-error hidden"></p>
+          </div>
+
+          <div id="uploadProgressBox" class="upload-progress-box hidden">
+            <div class="upload-progress-header">
+              <span id="uploadStatusText">업로드 준비 중...</span>
+              <span id="uploadPercentText">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="uploadProgressBar" class="progress-fill" style="width: 0%;"></div>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button id="writeCancelBtn" class="btn btn-outline" type="button" data-close="writeModal">취소</button>
+          <button id="writeSubmitBtn" class="btn btn-primary" type="submit">등록하기</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 카테고리 관리 모달 -->
+  <div id="categoryModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="categoryModalTitle">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h2 id="categoryModalTitle" class="modal-title">카테고리 관리</h2>
+        <button class="modal-close" type="button" data-close="categoryModal" aria-label="닫기">&times;</button>
+      </div>
+      <div class="modal-body">
+        <form id="addCategoryForm" class="inline-form">
+          <label for="newCategoryInput" class="sr-only">새 카테고리 이름</label>
+          <input
+            id="newCategoryInput"
+            type="text"
+            placeholder="새 카테고리 이름"
+            maxlength="30"
+            required
+          />
+          <button id="addCategoryBtn" class="btn btn-primary btn-sm" type="submit">추가</button>
+        </form>
+        <p id="categoryError" class="form-error hidden"></p>
+        <ul id="manageCategoryList" class="manage-category-list"></ul>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-outline" type="button" data-close="categoryModal">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
