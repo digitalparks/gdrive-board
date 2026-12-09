@@ -2,6 +2,8 @@ const WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbzl273EoE05-vF7qZbn
 const GUEST_MAX_FILE_SIZE = 15 * 1024 * 1024; // 15MB
 const ADMIN_MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB
 const ADMIN_SESSION_KEY = 'gdrive_board_admin_pw';
+const BOARD_CACHE_KEY = 'gdrive_board_cache_v1';
+const GET_TIMEOUT_MS = 15000;
 
 const state = {
   posts: [],
@@ -103,20 +105,65 @@ function showToast(message, type = 'info') {
   }, 3500);
 }
 
-async function apiGet(params = {}) {
+function loadCachedBoard() {
+  try {
+    const raw = localStorage.getItem(BOARD_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || !Array.isArray(parsed.posts) || !Array.isArray(parsed.categories)) {
+      return null;
+    }
+    return parsed;
+  } catch (err) {
+    return null;
+  }
+}
+
+function saveCachedBoard(posts, categories) {
+  try {
+    localStorage.setItem(
+      BOARD_CACHE_KEY,
+      JSON.stringify({
+        posts,
+        categories,
+        updatedAt: Date.now()
+      })
+    );
+  } catch (err) {
+    // Ignore storage quota or private mode errors
+  }
+}
+
+async function apiGet(params = {}, retries = 1) {
   const query = new URLSearchParams({
     ...params,
     t: String(Date.now())
   }).toString();
   const url = `${WEB_APP_URL}?${query}`;
-  const response = await fetch(url, {
-    method: 'GET',
-    cache: 'no-store'
-  });
-  if (!response.ok) {
-    throw new Error(`서버 응답 오류 (${response.status})`);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), GET_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal
+    });
+    if (!response.ok) {
+      throw new Error(`서버 응답 오류 (${response.status})`);
+    }
+    return await response.json();
+  } catch (err) {
+    if (retries > 0) {
+      return apiGet(params, retries - 1);
+    }
+    if (err && err.name === 'AbortError') {
+      throw new Error('서버 응답이 지연되고 있습니다. 잠시 후 다시 시도해 주세요.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
   }
-  return response.json();
 }
 
 async function apiPost(payload) {
@@ -365,6 +412,8 @@ async function loadBoardData(showLoading = true) {
     el.loadingState.classList.remove('hidden');
     el.emptyState.classList.add('hidden');
     el.postList.innerHTML = '';
+  } else if (state.posts.length > 0) {
+    el.postCountText.textContent = `총 ${getFilteredPosts().length}개 · 동기화 중...`;
   }
 
   try {
@@ -377,11 +426,16 @@ async function loadBoardData(showLoading = true) {
     if (state.activeCategory !== '전체' && !state.categories.includes(state.activeCategory)) {
       state.activeCategory = '전체';
     }
+    saveCachedBoard(state.posts, state.categories);
     renderCategories();
     renderPosts();
   } catch (err) {
-    showToast(err.message || '게시판 조회 중 오류가 발생했습니다.', 'error');
-    el.emptyState.classList.remove('hidden');
+    showToast(err.message || '서버 응답이 지연되고 있습니다. 잠시 후 다시 시도해 주세요.', 'error');
+    if (state.posts.length === 0) {
+      el.emptyState.classList.remove('hidden');
+    } else {
+      renderPosts();
+    }
   } finally {
     el.loadingState.classList.add('hidden');
   }
@@ -646,6 +700,7 @@ async function handleWriteSubmit(e) {
 
     if (res.post) {
       state.posts = [res.post, ...state.posts];
+      saveCachedBoard(state.posts, state.categories);
       renderPosts();
     }
 
@@ -693,6 +748,7 @@ async function handleDeletePost() {
       throw new Error(res.error || '삭제에 실패했습니다.');
     }
     state.posts = state.posts.filter((post) => post.id !== state.selectedPostId);
+    saveCachedBoard(state.posts, state.categories);
     renderPosts();
     closeModal(el.detailModal);
     showToast('게시글이 삭제되었습니다.', 'success');
@@ -734,6 +790,7 @@ async function handlePinDeleteSubmit(e) {
     }
 
     state.posts = state.posts.filter((post) => post.id !== state.selectedPostId);
+    saveCachedBoard(state.posts, state.categories);
     renderPosts();
     closeModal(el.pinDeleteModal);
     closeModal(el.detailModal);
@@ -769,6 +826,7 @@ async function handleAddCategory(e) {
       return;
     }
     state.categories = res.categories || state.categories;
+    saveCachedBoard(state.posts, state.categories);
     el.newCategoryInput.value = '';
     renderCategories();
     showToast('카테고리가 추가되었습니다.', 'success');
@@ -795,6 +853,7 @@ async function handleDeleteCategory(categoryName) {
       throw new Error(res.error || '카테고리 삭제 실패');
     }
     state.categories = res.categories || state.categories;
+    saveCachedBoard(state.posts, state.categories);
     if (state.activeCategory === categoryName) {
       state.activeCategory = '전체';
     }
@@ -906,7 +965,18 @@ function bindEvents() {
 async function init() {
   updateAdminUI();
   bindEvents();
-  await loadBoardData(true);
+
+  const cached = loadCachedBoard();
+  if (cached) {
+    state.posts = cached.posts;
+    state.categories = cached.categories;
+    el.loadingState.classList.add('hidden');
+    renderCategories();
+    renderPosts();
+    await loadBoardData(false);
+  } else {
+    await loadBoardData(true);
+  }
 }
 
 init();
