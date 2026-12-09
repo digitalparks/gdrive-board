@@ -86,9 +86,15 @@ function showToast(message, type = 'info') {
 }
 
 async function apiGet(params = {}) {
-  const query = new URLSearchParams(params).toString();
-  const url = query ? `${WEB_APP_URL}?${query}` : WEB_APP_URL;
-  const response = await fetch(url, { method: 'GET' });
+  const query = new URLSearchParams({
+    ...params,
+    t: String(Date.now())
+  }).toString();
+  const url = `${WEB_APP_URL}?${query}`;
+  const response = await fetch(url, {
+    method: 'GET',
+    cache: 'no-store'
+  });
   if (!response.ok) {
     throw new Error(`서버 응답 오류 (${response.status})`);
   }
@@ -170,7 +176,9 @@ function renderCategories() {
     option.textContent = cat;
     el.postCategorySelect.appendChild(option);
   });
-  if (writeCategories.includes(currentVal)) {
+  if (state.activeCategory !== '전체' && writeCategories.includes(state.activeCategory)) {
+    el.postCategorySelect.value = state.activeCategory;
+  } else if (writeCategories.includes(currentVal)) {
     el.postCategorySelect.value = currentVal;
   }
 
@@ -317,6 +325,10 @@ async function loadBoardData(showLoading = true) {
   } finally {
     el.loadingState.classList.add('hidden');
   }
+}
+
+async function loadPosts(showLoading = false) {
+  return loadBoardData(showLoading);
 }
 
 function setSelectedFile(file) {
@@ -508,13 +520,18 @@ async function handleWriteSubmit(e) {
       throw new Error(res.error || '게시글 저장에 실패했습니다.');
     }
 
+    if (res.post) {
+      state.posts = [res.post, ...state.posts];
+      renderPosts();
+    }
+
     state.isUploading = false;
     el.writeForm.reset();
     setSelectedFile(null);
     el.uploadProgressBox.classList.add('hidden');
     closeModal(el.writeModal);
     showToast('게시글이 등록되었습니다.', 'success');
-    await loadBoardData(false);
+    await loadPosts(false);
   } catch (err) {
     showToast(err.message || '게시글 등록 중 오류가 발생했습니다.', 'error');
   } finally {
@@ -541,9 +558,11 @@ async function handleDeletePost() {
     if (!res.success) {
       throw new Error(res.error || '삭제에 실패했습니다.');
     }
+    state.posts = state.posts.filter((post) => post.id !== state.selectedPostId);
+    renderPosts();
     closeModal(el.detailModal);
     showToast('게시글이 삭제되었습니다.', 'success');
-    await loadBoardData(false);
+    await loadPosts(false);
   } catch (err) {
     showToast(err.message || '게시글 삭제 중 오류가 발생했습니다.', 'error');
   } finally {
@@ -576,6 +595,7 @@ async function handleAddCategory(e) {
     el.newCategoryInput.value = '';
     renderCategories();
     showToast('카테고리가 추가되었습니다.', 'success');
+    await loadPosts(false);
   } catch (err) {
     el.categoryError.textContent = err.message || '오류가 발생했습니다.';
     el.categoryError.classList.remove('hidden');
@@ -604,6 +624,7 @@ async function handleDeleteCategory(categoryName) {
     renderCategories();
     renderPosts();
     showToast('카테고리가 삭제되었습니다.', 'success');
+    await loadPosts(false);
   } catch (err) {
     showToast(err.message || '카테고리 삭제 중 오류가 발생했습니다.', 'error');
   }
@@ -629,6 +650,11 @@ function bindEvents() {
   el.openWriteModalBtn.addEventListener('click', () => {
     el.uploadProgressBox.classList.add('hidden');
     el.fileError.classList.add('hidden');
+    if (state.activeCategory !== '전체' && state.categories.includes(state.activeCategory)) {
+      el.postCategorySelect.value = state.activeCategory;
+    } else if (el.postCategorySelect.options.length > 0) {
+      el.postCategorySelect.selectedIndex = 0;
+    }
     openModal(el.writeModal);
     setTimeout(() => el.postTitleInput.focus(), 50);
   });
