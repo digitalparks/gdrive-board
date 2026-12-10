@@ -463,12 +463,21 @@ body {
   max-width: 640px;
 }
 
+.modal > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
 .modal-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 16px 20px;
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .modal-title {
@@ -493,6 +502,8 @@ body {
 
 .modal-body {
   padding: 20px;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
 }
 
@@ -504,6 +515,7 @@ body {
   padding: 14px 20px;
   border-top: 1px solid var(--border);
   background: #fafafa;
+  flex-shrink: 0;
 }
 
 /* Detail Modal */
