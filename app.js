@@ -1,6 +1,6 @@
 const WEB_APP_URL = 'https://script.google.com/macros/s/AKfycbzl273EoE05-vF7qZbnlhujvE_YU-O5fQWBNr2rgHfskFmWqnkPXEv6K6D1Wa2z1YTE/exec';
-const GUEST_MAX_FILE_SIZE = 15 * 1024 * 1024; // 15MB
-const ADMIN_MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB
+const GUEST_MAX_FILE_SIZE = 15 * 1024 * 1024; // 15MB total per guest upload
+const ADMIN_MAX_FILE_SIZE = 100 * 1024 * 1024; // 100MB per file for admin
 const ADMIN_SESSION_KEY = 'gdrive_board_admin_pw';
 const BOARD_CACHE_KEY = 'gdrive_board_cache_v1';
 const GET_TIMEOUT_MS = 15000;
@@ -12,7 +12,9 @@ const state = {
   searchQuery: '',
   adminPassword: sessionStorage.getItem(ADMIN_SESSION_KEY) || '',
   selectedPostId: null,
-  selectedFile: null,
+  editingPost: null,
+  removedExistingFileIds: new Set(),
+  selectedFiles: [],
   isUploading: false
 };
 
@@ -36,9 +38,9 @@ const el = {
   detailDate: document.getElementById('detailDate'),
   detailTitle: document.getElementById('detailTitle'),
   detailContent: document.getElementById('detailContent'),
-  detailAttachmentBox: document.getElementById('detailAttachmentBox'),
-  detailFileName: document.getElementById('detailFileName'),
-  detailDownloadLink: document.getElementById('detailDownloadLink'),
+  detailAttachmentSection: document.getElementById('detailAttachmentSection'),
+  detailAttachmentList: document.getElementById('detailAttachmentList'),
+  editPostBtn: document.getElementById('editPostBtn'),
   deletePostBtn: document.getElementById('deletePostBtn'),
 
   loginModal: document.getElementById('loginModal'),
@@ -48,6 +50,7 @@ const el = {
   loginSubmitBtn: document.getElementById('loginSubmitBtn'),
 
   writeModal: document.getElementById('writeModal'),
+  writeModalTitle: document.getElementById('writeModalTitle'),
   writeForm: document.getElementById('writeForm'),
   postCategorySelect: document.getElementById('postCategorySelect'),
   postAuthorLabel: document.getElementById('postAuthorLabel'),
@@ -56,13 +59,15 @@ const el = {
   postPinInput: document.getElementById('postPinInput'),
   postTitleInput: document.getElementById('postTitleInput'),
   postContentInput: document.getElementById('postContentInput'),
+  existingFilesSection: document.getElementById('existingFilesSection'),
+  existingFilesList: document.getElementById('existingFilesList'),
   fileUploadLabel: document.getElementById('fileUploadLabel'),
   fileDropNotice: document.getElementById('fileDropNotice'),
   fileDropZone: document.getElementById('fileDropZone'),
   postFileInput: document.getElementById('postFileInput'),
-  selectedFileInfo: document.getElementById('selectedFileInfo'),
-  selectedFileName: document.getElementById('selectedFileName'),
-  clearFileBtn: document.getElementById('clearFileBtn'),
+  selectedFilesBox: document.getElementById('selectedFilesBox'),
+  selectedFilesSummary: document.getElementById('selectedFilesSummary'),
+  selectedFilesList: document.getElementById('selectedFilesList'),
   fileError: document.getElementById('fileError'),
   uploadProgressBox: document.getElementById('uploadProgressBox'),
   uploadStatusText: document.getElementById('uploadStatusText'),
@@ -91,8 +96,58 @@ function isAdmin() {
   return Boolean(state.adminPassword);
 }
 
-function getMaxFileSize() {
-  return isAdmin() ? ADMIN_MAX_FILE_SIZE : GUEST_MAX_FILE_SIZE;
+function parseFieldList(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((item) => String(item || '').trim());
+  }
+  const str = String(raw || '').trim();
+  if (!str) return [];
+  if (str.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(str);
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => String(item || '').trim());
+      }
+    } catch (err) {
+      // Fallback to single string if not valid JSON array
+    }
+  }
+  return [str];
+}
+
+function normalizePostFiles(post) {
+  if (!post) return [];
+  if (Array.isArray(post.files)) {
+    return post.files
+      .filter((f) => f && (f.fileId || f.fileName || f.fileUrl))
+      .map((f) => {
+        const fileId = String(f.fileId || '').trim();
+        return {
+          fileId,
+          fileName: String(f.fileName || '').trim() || '첨부파일',
+          fileUrl:
+            String(f.fileUrl || '').trim() ||
+            (fileId ? `https://drive.google.com/uc?export=download&id=${fileId}` : '')
+        };
+      });
+  }
+
+  const names = parseFieldList(post.fileName);
+  const urls = parseFieldList(post.fileUrl);
+  const ids = parseFieldList(post.fileId);
+  const count = Math.max(names.length, urls.length, ids.length);
+  const files = [];
+
+  for (let i = 0; i < count; i += 1) {
+    const fileId = ids[i] || '';
+    const fileName = names[i] || (fileId ? '첨부파일' : '');
+    const fileUrl =
+      urls[i] || (fileId ? `https://drive.google.com/uc?export=download&id=${fileId}` : '');
+    if (fileId || fileName || fileUrl) {
+      files.push({ fileId, fileName, fileUrl });
+    }
+  }
+  return files;
 }
 
 function showToast(message, type = 'info') {
@@ -206,6 +261,33 @@ function closeModal(modal) {
   modal.classList.add('hidden');
 }
 
+function syncWriteFormLabels() {
+  const loggedIn = isAdmin();
+  const isEditing = Boolean(state.editingPost);
+
+  if (loggedIn) {
+    el.fileUploadLabel.textContent = '첨부파일 추가 (선택, 파일당 최대 100MB)';
+    el.fileDropNotice.innerHTML =
+      '<strong>파일 선택 (다중 가능)</strong> 또는 이곳으로 드래그하세요 (관리자 모드: 파일당 최대 100MB 이내 업로드 가능)';
+    el.postAuthorLabel.textContent = '작성자 (선택)';
+    el.postPinLabel.textContent = isEditing
+      ? '삭제 비밀번호 (관리자는 입력 불필요)'
+      : '삭제 비밀번호 (선택, 4자리 숫자)';
+    el.postAuthorInput.required = false;
+    el.postPinInput.required = false;
+  } else {
+    el.fileUploadLabel.textContent = '첨부파일 추가 (선택, 전체 합산 최대 15MB)';
+    el.fileDropNotice.innerHTML =
+      '<strong>파일 선택 (다중 가능)</strong> 또는 이곳으로 드래그하세요 (첨부파일은 전체 합산 최대 15MB 이내만 업로드 가능합니다.)';
+    el.postAuthorLabel.textContent = '작성자';
+    el.postPinLabel.textContent = isEditing
+      ? '수정 확인 비밀번호 (작성 시 PIN 4자리)'
+      : '삭제/수정 비밀번호 (4자리 숫자)';
+    el.postAuthorInput.required = true;
+    el.postPinInput.required = true;
+  }
+}
+
 function updateAdminUI() {
   const loggedIn = isAdmin();
   el.adminBadge.classList.toggle('hidden', !loggedIn);
@@ -213,30 +295,15 @@ function updateAdminUI() {
   el.adminAuthBtn.textContent = loggedIn ? '로그아웃' : '관리자 로그인';
 
   if (loggedIn) {
-    el.fileUploadLabel.textContent = '첨부파일 (선택, 최대 100MB)';
-    el.fileDropNotice.innerHTML =
-      '<strong>파일 선택</strong> 또는 이곳으로 드래그하세요 (관리자 모드: 최대 100MB 이내 업로드 가능)';
     el.footerNotice.textContent =
-      '관리자 모드: 최대 100MB 이내 업로드 가능 · Google Drive & Apps Script 연동';
-    el.postAuthorLabel.textContent = '작성자 (선택)';
-    el.postPinLabel.textContent = '삭제 비밀번호 (선택, 4자리 숫자)';
-    el.postAuthorInput.required = false;
-    el.postPinInput.required = false;
+      '관리자 모드: 파일당 최대 100MB 이내 업로드 가능 · Google Drive & Apps Script 연동';
   } else {
-    el.fileUploadLabel.textContent = '첨부파일 (선택, 최대 15MB)';
-    el.fileDropNotice.innerHTML =
-      '<strong>파일 선택</strong> 또는 이곳으로 드래그하세요 (첨부파일은 최대 15MB 이내만 업로드 가능합니다.)';
     el.footerNotice.textContent =
       '첨부파일은 최대 15MB 이내만 업로드 가능합니다. · Google Drive & Apps Script 연동';
-    el.postAuthorLabel.textContent = '작성자';
-    el.postPinLabel.textContent = '삭제 비밀번호 (4자리 숫자)';
-    el.postAuthorInput.required = true;
-    el.postPinInput.required = true;
   }
 
-  if (state.selectedFile) {
-    setSelectedFile(state.selectedFile);
-  }
+  syncWriteFormLabels();
+  validateCurrentSelectedFiles();
 }
 
 function renderCategories() {
@@ -266,7 +333,9 @@ function renderCategories() {
     option.textContent = cat;
     el.postCategorySelect.appendChild(option);
   });
-  if (state.activeCategory !== '전체' && writeCategories.includes(state.activeCategory)) {
+  if (state.editingPost && writeCategories.includes(state.editingPost.category)) {
+    el.postCategorySelect.value = state.editingPost.category;
+  } else if (state.activeCategory !== '전체' && writeCategories.includes(state.activeCategory)) {
     el.postCategorySelect.value = state.activeCategory;
   } else if (writeCategories.includes(currentVal)) {
     el.postCategorySelect.value = currentVal;
@@ -300,7 +369,8 @@ function getFilteredPosts() {
       state.activeCategory === '전체' || post.category === state.activeCategory;
     if (!matchesCategory) return false;
     if (!q) return true;
-    const target = `${post.title} ${post.content} ${post.fileName} ${post.author || ''}`.toLowerCase();
+    const filesText = normalizePostFiles(post).map((f) => f.fileName).join(' ');
+    const target = `${post.title} ${post.content} ${filesText} ${post.author || ''}`.toLowerCase();
     return target.includes(q);
   });
 }
@@ -360,10 +430,14 @@ function renderPosts() {
       card.appendChild(excerpt);
     }
 
-    if (post.fileName) {
+    const files = normalizePostFiles(post);
+    if (files.length > 0) {
       const fileChip = document.createElement('div');
       fileChip.className = 'post-file-chip';
-      fileChip.textContent = `📎 ${post.fileName}`;
+      fileChip.textContent =
+        files.length === 1
+          ? `📎 ${files[0].fileName}`
+          : `📎 ${files[0].fileName} 외 ${files.length - 1}건`;
       card.appendChild(fileChip);
     }
 
@@ -393,15 +467,44 @@ function openPostDetail(post) {
   el.detailTitle.textContent = post.title;
   el.detailContent.textContent = post.content || '(내용 없음)';
 
-  if (post.fileUrl || post.fileId) {
-    const downloadUrl =
-      post.fileUrl || `https://drive.google.com/uc?export=download&id=${post.fileId}`;
-    el.detailFileName.textContent = post.fileName || '첨부파일';
-    el.detailDownloadLink.href = downloadUrl;
-    el.detailAttachmentBox.classList.remove('hidden');
+  const files = normalizePostFiles(post);
+  el.detailAttachmentList.innerHTML = '';
+  if (files.length > 0) {
+    files.forEach((file) => {
+      const card = document.createElement('div');
+      card.className = 'attachment-card';
+
+      const info = document.createElement('div');
+      info.className = 'attachment-info';
+
+      const icon = document.createElement('span');
+      icon.className = 'attachment-icon';
+      icon.setAttribute('aria-hidden', 'true');
+      icon.textContent = '📎';
+
+      const nameWrap = document.createElement('div');
+      const nameEl = document.createElement('div');
+      nameEl.className = 'attachment-name';
+      nameEl.textContent = file.fileName;
+      nameWrap.appendChild(nameEl);
+
+      info.appendChild(icon);
+      info.appendChild(nameWrap);
+
+      const link = document.createElement('a');
+      link.className = 'btn btn-primary btn-sm';
+      link.href = file.fileUrl;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.textContent = '다운로드';
+
+      card.appendChild(info);
+      card.appendChild(link);
+      el.detailAttachmentList.appendChild(card);
+    });
+    el.detailAttachmentSection.classList.remove('hidden');
   } else {
-    el.detailAttachmentBox.classList.add('hidden');
-    el.detailDownloadLink.href = '#';
+    el.detailAttachmentSection.classList.add('hidden');
   }
 
   openModal(el.detailModal);
@@ -445,33 +548,230 @@ async function loadPosts(showLoading = false) {
   return loadBoardData(showLoading);
 }
 
-function setSelectedFile(file) {
+function getTotalSelectedBytes(files = state.selectedFiles) {
+  return files.reduce((sum, f) => sum + (f.size || 0), 0);
+}
+
+function validateCurrentSelectedFiles() {
+  el.fileError.classList.add('hidden');
+  el.fileError.textContent = '';
+  if (state.selectedFiles.length === 0) return true;
+
+  if (isAdmin()) {
+    const oversized = state.selectedFiles.find((f) => f.size > ADMIN_MAX_FILE_SIZE);
+    if (oversized) {
+      el.fileError.textContent = `관리자 모드 파일당 최대 용량(100MB)을 초과했습니다: ${oversized.name} (${formatBytes(oversized.size)})`;
+      el.fileError.classList.remove('hidden');
+      return false;
+    }
+  } else {
+    const total = getTotalSelectedBytes();
+    if (total > GUEST_MAX_FILE_SIZE) {
+      el.fileError.textContent = `비로그인 상태에서는 첨부파일 전체 합산 15MB 이내만 업로드 가능합니다. (현재: ${formatBytes(total)})`;
+      el.fileError.classList.remove('hidden');
+      return false;
+    }
+  }
+  return true;
+}
+
+function renderSelectedFiles() {
+  el.selectedFilesList.innerHTML = '';
+  if (state.selectedFiles.length === 0) {
+    el.selectedFilesBox.classList.add('hidden');
+    el.selectedFilesSummary.textContent = '';
+    return;
+  }
+
+  const totalBytes = getTotalSelectedBytes();
+  el.selectedFilesSummary.textContent = `선택된 새 첨부파일 ${state.selectedFiles.length}개 (총 ${formatBytes(totalBytes)})`;
+
+  state.selectedFiles.forEach((file, index) => {
+    const li = document.createElement('li');
+    li.className = 'selected-file-item';
+
+    const meta = document.createElement('div');
+    meta.className = 'file-item-meta';
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'file-item-name';
+    nameSpan.textContent = file.name;
+
+    const sizeSpan = document.createElement('span');
+    sizeSpan.className = 'file-item-size';
+    sizeSpan.textContent = formatBytes(file.size);
+
+    meta.appendChild(nameSpan);
+    meta.appendChild(sizeSpan);
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'btn btn-outline btn-xs';
+    removeBtn.textContent = 'X';
+    removeBtn.title = '선택 취소';
+    removeBtn.addEventListener('click', () => {
+      state.selectedFiles.splice(index, 1);
+      renderSelectedFiles();
+      validateCurrentSelectedFiles();
+    });
+
+    li.appendChild(meta);
+    li.appendChild(removeBtn);
+    el.selectedFilesList.appendChild(li);
+  });
+
+  el.selectedFilesBox.classList.remove('hidden');
+}
+
+function addSelectedFiles(fileList) {
+  const incoming = Array.from(fileList || []);
+  if (incoming.length === 0) return;
+
   el.fileError.classList.add('hidden');
   el.fileError.textContent = '';
 
-  if (!file) {
-    state.selectedFile = null;
-    el.postFileInput.value = '';
-    el.selectedFileInfo.classList.add('hidden');
-    el.selectedFileName.textContent = '';
+  const nextFiles = [...state.selectedFiles];
+  for (const file of incoming) {
+    const isDuplicate = nextFiles.some(
+      (f) => f.name === file.name && f.size === file.size && f.lastModified === file.lastModified
+    );
+    if (isDuplicate) continue;
+
+    if (isAdmin()) {
+      if (file.size > ADMIN_MAX_FILE_SIZE) {
+        el.fileError.textContent = `관리자 모드 파일당 최대 용량(100MB)을 초과했습니다: ${file.name} (${formatBytes(file.size)})`;
+        el.fileError.classList.remove('hidden');
+        continue;
+      }
+      nextFiles.push(file);
+    } else {
+      const nextTotal = getTotalSelectedBytes(nextFiles) + file.size;
+      if (nextTotal > GUEST_MAX_FILE_SIZE) {
+        el.fileError.textContent = `비로그인 상태에서는 첨부파일 전체 합산 15MB 이내만 업로드 가능합니다. (초과 파일: ${file.name}, 합산: ${formatBytes(nextTotal)})`;
+        el.fileError.classList.remove('hidden');
+        break;
+      }
+      nextFiles.push(file);
+    }
+  }
+
+  state.selectedFiles = nextFiles;
+  el.postFileInput.value = '';
+  renderSelectedFiles();
+}
+
+function clearSelectedFiles() {
+  state.selectedFiles = [];
+  el.postFileInput.value = '';
+  el.fileError.classList.add('hidden');
+  el.fileError.textContent = '';
+  renderSelectedFiles();
+}
+
+function renderExistingFiles() {
+  el.existingFilesList.innerHTML = '';
+  if (!state.editingPost) {
+    el.existingFilesSection.classList.add('hidden');
     return;
   }
 
-  const maxSize = getMaxFileSize();
-  if (file.size > maxSize) {
-    state.selectedFile = null;
-    el.postFileInput.value = '';
-    el.selectedFileInfo.classList.add('hidden');
-    el.fileError.textContent = isAdmin()
-      ? `관리자 모드 최대 업로드 용량(100MB)을 초과했습니다. (${formatBytes(file.size)})`
-      : `첨부파일은 최대 15MB 이내만 업로드 가능합니다. (선택한 파일: ${formatBytes(file.size)})`;
-    el.fileError.classList.remove('hidden');
+  const existingFiles = normalizePostFiles(state.editingPost);
+  if (existingFiles.length === 0) {
+    el.existingFilesSection.classList.add('hidden');
     return;
   }
 
-  state.selectedFile = file;
-  el.selectedFileName.textContent = `${file.name} (${formatBytes(file.size)})`;
-  el.selectedFileInfo.classList.remove('hidden');
+  existingFiles.forEach((file) => {
+    const isMarked = state.removedExistingFileIds.has(file.fileId);
+    const li = document.createElement('li');
+    li.className = `existing-file-item ${isMarked ? 'marked-delete' : ''}`;
+
+    const meta = document.createElement('div');
+    meta.className = 'file-item-meta';
+
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'file-item-name';
+    nameSpan.textContent = isMarked ? `${file.fileName} (삭제 예정)` : file.fileName;
+    meta.appendChild(nameSpan);
+
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = isMarked ? 'btn btn-outline btn-xs' : 'btn btn-danger btn-xs';
+    toggleBtn.textContent = isMarked ? '복구' : '삭제';
+    toggleBtn.addEventListener('click', () => {
+      if (!file.fileId) return;
+      if (state.removedExistingFileIds.has(file.fileId)) {
+        state.removedExistingFileIds.delete(file.fileId);
+      } else {
+        state.removedExistingFileIds.add(file.fileId);
+      }
+      renderExistingFiles();
+    });
+
+    li.appendChild(meta);
+    li.appendChild(toggleBtn);
+    el.existingFilesList.appendChild(li);
+  });
+
+  el.existingFilesSection.classList.remove('hidden');
+}
+
+function openCreateModal() {
+  state.editingPost = null;
+  state.removedExistingFileIds = new Set();
+  el.writeForm.reset();
+  clearSelectedFiles();
+  el.uploadProgressBox.classList.add('hidden');
+  el.writeModalTitle.textContent = '새 게시글 작성';
+  el.writeSubmitBtn.textContent = '등록하기';
+
+  if (state.activeCategory !== '전체' && state.categories.includes(state.activeCategory)) {
+    el.postCategorySelect.value = state.activeCategory;
+  } else if (el.postCategorySelect.options.length > 0) {
+    el.postCategorySelect.selectedIndex = 0;
+  }
+
+  renderExistingFiles();
+  syncWriteFormLabels();
+  openModal(el.writeModal);
+  setTimeout(() => {
+    if (!isAdmin()) {
+      el.postAuthorInput.focus();
+    } else {
+      el.postTitleInput.focus();
+    }
+  }, 50);
+}
+
+function openEditModal(post) {
+  state.editingPost = post;
+  state.removedExistingFileIds = new Set();
+  el.writeForm.reset();
+  clearSelectedFiles();
+  el.uploadProgressBox.classList.add('hidden');
+  el.writeModalTitle.textContent = '게시글 수정';
+  el.writeSubmitBtn.textContent = '수정 저장';
+
+  renderCategories();
+  if (post.category && state.categories.includes(post.category)) {
+    el.postCategorySelect.value = post.category;
+  }
+  el.postAuthorInput.value = post.author || '';
+  el.postPinInput.value = '';
+  el.postTitleInput.value = post.title || '';
+  el.postContentInput.value = post.content || '';
+
+  renderExistingFiles();
+  syncWriteFormLabels();
+  closeModal(el.detailModal);
+  openModal(el.writeModal);
+  setTimeout(() => {
+    if (!isAdmin()) {
+      el.postPinInput.focus();
+    } else {
+      el.postTitleInput.focus();
+    }
+  }, 50);
 }
 
 function updateUploadProgress(percent, statusText) {
@@ -483,56 +783,68 @@ function updateUploadProgress(percent, statusText) {
   }
 }
 
-function readFileAsBase64(file, onProgress) {
+function readSingleFileAsBase64(file, onChunkProgress) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onprogress = (event) => {
-      if (event.lengthComputable && event.total > 0) {
-        const pct = Math.min(50, Math.round((event.loaded / event.total) * 50));
-        onProgress(pct, `첨부파일 인코딩 중... (${formatBytes(event.loaded)} / ${formatBytes(event.total)})`);
+      if (event.lengthComputable && event.total > 0 && onChunkProgress) {
+        onChunkProgress(event.loaded / event.total);
       }
     };
     reader.onload = () => {
       const result = String(reader.result || '');
       const commaIdx = result.indexOf(',');
-      const base64 = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
-      onProgress(60, '서버를 통해 구글 드라이브에 업로드 중...');
+      const base64Data = commaIdx >= 0 ? result.slice(commaIdx + 1) : result;
       resolve({
         fileName: file.name,
-        fileMimeType: file.type || 'application/octet-stream',
-        fileData: base64
+        mimeType: file.type || 'application/octet-stream',
+        base64Data
       });
     };
     reader.onerror = () => {
-      reject(new Error('첨부파일을 읽는 중 오류가 발생했습니다.'));
+      reject(new Error(`파일(${file.name})을 읽는 중 오류가 발생했습니다.`));
     };
     reader.readAsDataURL(file);
   });
 }
 
-async function uploadFileToDrive(file, password, onProgress) {
-  onProgress(0, '업로드 인증 토큰 발급 중...');
-  const tokenRes = await apiGet({ action: 'getToken', password });
-  if (!tokenRes.success || !tokenRes.token) {
-    throw new Error(tokenRes.error || '업로드 토큰을 발급받지 못했습니다.');
+async function encodeGuestFiles(files, onProgress) {
+  const totalBytes = Math.max(getTotalSelectedBytes(files), 1);
+  let completedBytes = 0;
+  const encoded = [];
+
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i];
+    const item = await readSingleFileAsBase64(file, (ratio) => {
+      const overall = Math.min(
+        75,
+        Math.round(((completedBytes + file.size * ratio) / totalBytes) * 75)
+      );
+      onProgress(overall, `첨부파일 인코딩 중... (${i + 1}/${files.length}: ${file.name})`);
+    });
+    completedBytes += file.size;
+    encoded.push(item);
   }
 
-  const mimeType = file.type || 'application/octet-stream';
-  onProgress(0, '구글 드라이브 업로드 세션 생성 중...');
+  onProgress(80, '서버를 통해 구글 드라이브에 저장 중...');
+  return encoded;
+}
 
+async function uploadSingleFileToDrive(file, token, folderId, onBytesProgress) {
+  const mimeType = file.type || 'application/octet-stream';
   const initRes = await fetch(
     'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable',
     {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${tokenRes.token}`,
+        Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json; charset=UTF-8',
         'X-Upload-Content-Type': mimeType,
         'X-Upload-Content-Length': String(file.size)
       },
       body: JSON.stringify({
         name: file.name,
-        parents: [tokenRes.folderId]
+        parents: [folderId]
       })
     }
   );
@@ -553,9 +865,8 @@ async function uploadFileToDrive(file, password, onProgress) {
     xhr.setRequestHeader('Content-Type', mimeType);
 
     xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable && event.total > 0) {
-        const pct = Math.min(100, Math.round((event.loaded / event.total) * 100));
-        onProgress(pct, `드라이브로 업로드 중... (${formatBytes(event.loaded)} / ${formatBytes(event.total)})`);
+      if (event.lengthComputable && event.total > 0 && onBytesProgress) {
+        onBytesProgress(event.loaded);
       }
     };
 
@@ -563,7 +874,6 @@ async function uploadFileToDrive(file, password, onProgress) {
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const uploaded = JSON.parse(xhr.responseText);
-          onProgress(100, '드라이브 업로드 완료');
           resolve({
             fileId: uploaded.id,
             fileName: uploaded.name || file.name,
@@ -578,11 +888,45 @@ async function uploadFileToDrive(file, password, onProgress) {
     };
 
     xhr.onerror = () => {
-      reject(new Error('네트워크 오류로 파일 업로드에 실패했습니다.'));
+      reject(new Error(`네트워크 오류로 파일(${file.name}) 업로드에 실패했습니다.`));
     };
 
     xhr.send(file);
   });
+}
+
+async function uploadAdminFiles(files, password, onProgress) {
+  onProgress(0, '업로드 인증 토큰 발급 중...');
+  const tokenRes = await apiGet({ action: 'getToken', password });
+  if (!tokenRes.success || !tokenRes.token) {
+    throw new Error(tokenRes.error || '업로드 토큰을 발급받지 못했습니다.');
+  }
+
+  const totalBytes = Math.max(getTotalSelectedBytes(files), 1);
+  let completedBytes = 0;
+  const uploadedFiles = [];
+
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i];
+    onProgress(
+      Math.round((completedBytes / totalBytes) * 100),
+      `드라이브 업로드 중... (${i + 1}/${files.length}: ${file.name})`
+    );
+    const meta = await uploadSingleFileToDrive(
+      file,
+      tokenRes.token,
+      tokenRes.folderId,
+      (loaded) => {
+        const pct = Math.min(100, Math.round(((completedBytes + loaded) / totalBytes) * 100));
+        onProgress(pct, `드라이브 업로드 중... (${i + 1}/${files.length}: ${file.name})`);
+      }
+    );
+    completedBytes += file.size;
+    uploadedFiles.push(meta);
+  }
+
+  onProgress(100, '드라이브 업로드 완료');
+  return uploadedFiles;
 }
 
 async function handleLoginSubmit(e) {
@@ -620,6 +964,7 @@ async function handleWriteSubmit(e) {
   if (state.isUploading) return;
 
   const adminMode = isAdmin();
+  const isEditing = Boolean(state.editingPost);
   const category = el.postCategorySelect.value;
   const author = el.postAuthorInput.value.trim();
   const pin = el.postPinInput.value.trim();
@@ -638,17 +983,18 @@ async function handleWriteSubmit(e) {
       return;
     }
     if (!/^\d{4}$/.test(pin)) {
-      showToast('삭제 비밀번호(PIN)는 4자리 숫자로 입력해 주세요.', 'error');
+      showToast('비밀번호(PIN)는 4자리 숫자로 입력해 주세요.', 'error');
       el.postPinInput.focus();
       return;
     }
-    if (state.selectedFile && state.selectedFile.size > GUEST_MAX_FILE_SIZE) {
-      showToast('첨부파일은 최대 15MB 이내만 업로드 가능합니다.', 'error');
-      return;
-    }
-  } else if (pin && !/^\d{4}$/.test(pin)) {
-    showToast('삭제 비밀번호(PIN)를 입력할 경우 4자리 숫자로 입력해 주세요.', 'error');
+  } else if (!isEditing && pin && !/^\d{4}$/.test(pin)) {
+    showToast('비밀번호(PIN)를 입력할 경우 4자리 숫자로 입력해 주세요.', 'error');
     el.postPinInput.focus();
+    return;
+  }
+
+  if (!validateCurrentSelectedFiles()) {
+    showToast(el.fileError.textContent || '첨부파일 용량을 확인해 주세요.', 'error');
     return;
   }
 
@@ -658,8 +1004,8 @@ async function handleWriteSubmit(e) {
   el.writeSubmitBtn.textContent = '처리 중...';
 
   try {
-    let payload = {
-      action: 'addPost',
+    const payload = {
+      action: isEditing ? 'updatePost' : 'addPost',
       category,
       title,
       content,
@@ -667,29 +1013,31 @@ async function handleWriteSubmit(e) {
       pin
     };
 
+    if (isEditing) {
+      payload.id = state.editingPost.id;
+      const existingFiles = normalizePostFiles(state.editingPost);
+      payload.keepFileIds = existingFiles
+        .filter((f) => f.fileId && !state.removedExistingFileIds.has(f.fileId))
+        .map((f) => f.fileId);
+    }
+
     if (adminMode) {
       payload.password = state.adminPassword;
-      if (state.selectedFile) {
-        const fileMeta = await uploadFileToDrive(
-          state.selectedFile,
+      if (state.selectedFiles.length > 0) {
+        payload.uploadedFiles = await uploadAdminFiles(
+          state.selectedFiles,
           state.adminPassword,
           updateUploadProgress
         );
-        payload.fileName = fileMeta.fileName;
-        payload.fileUrl = fileMeta.fileUrl;
-        payload.fileId = fileMeta.fileId;
       }
       updateUploadProgress(
-        state.selectedFile ? 100 : 50,
-        '게시글을 시트에 저장하는 중...'
+        state.selectedFiles.length > 0 ? 100 : 50,
+        isEditing ? '수정 내용을 저장하는 중...' : '게시글을 시트에 저장하는 중...'
       );
-    } else if (state.selectedFile) {
-      const encoded = await readFileAsBase64(state.selectedFile, updateUploadProgress);
-      payload.fileName = encoded.fileName;
-      payload.fileMimeType = encoded.fileMimeType;
-      payload.fileData = encoded.fileData;
+    } else if (state.selectedFiles.length > 0) {
+      payload.files = await encodeGuestFiles(state.selectedFiles, updateUploadProgress);
     } else {
-      updateUploadProgress(50, '게시글을 시트에 저장하는 중...');
+      updateUploadProgress(50, isEditing ? '수정 내용을 저장하는 중...' : '게시글을 시트에 저장하는 중...');
     }
 
     const res = await apiPost(payload);
@@ -699,25 +1047,31 @@ async function handleWriteSubmit(e) {
     }
 
     if (res.post) {
-      state.posts = [res.post, ...state.posts];
+      if (isEditing) {
+        state.posts = state.posts.map((p) => (p.id === res.post.id ? res.post : p));
+      } else {
+        state.posts = [res.post, ...state.posts];
+      }
       saveCachedBoard(state.posts, state.categories);
       renderPosts();
     }
 
     state.isUploading = false;
+    state.editingPost = null;
+    state.removedExistingFileIds = new Set();
     el.writeForm.reset();
-    setSelectedFile(null);
+    clearSelectedFiles();
     el.uploadProgressBox.classList.add('hidden');
     closeModal(el.writeModal);
-    showToast('게시글이 등록되었습니다.', 'success');
+    showToast(isEditing ? '게시글이 수정되었습니다.' : '게시글이 등록되었습니다.', 'success');
     await loadPosts(false);
   } catch (err) {
-    showToast(err.message || '게시글 등록 중 오류가 발생했습니다.', 'error');
+    showToast(err.message || '게시글 저장 중 오류가 발생했습니다.', 'error');
   } finally {
     state.isUploading = false;
     el.writeSubmitBtn.disabled = false;
     el.writeCancelBtn.disabled = false;
-    el.writeSubmitBtn.textContent = '등록하기';
+    el.writeSubmitBtn.textContent = state.editingPost ? '수정 저장' : '등록하기';
   }
 }
 
@@ -733,7 +1087,7 @@ async function handleDeletePost() {
     return;
   }
 
-  if (!window.confirm('이 게시글과 첨부파일을 삭제하시겠습니까?')) return;
+  if (!window.confirm('이 게시글과 첨부파일을 모두 삭제하시겠습니까?')) return;
 
   el.deletePostBtn.disabled = true;
   el.deletePostBtn.textContent = '삭제 중...';
@@ -883,22 +1237,11 @@ function bindEvents() {
     }
   });
 
-  el.openWriteModalBtn.addEventListener('click', () => {
-    el.uploadProgressBox.classList.add('hidden');
-    el.fileError.classList.add('hidden');
-    if (state.activeCategory !== '전체' && state.categories.includes(state.activeCategory)) {
-      el.postCategorySelect.value = state.activeCategory;
-    } else if (el.postCategorySelect.options.length > 0) {
-      el.postCategorySelect.selectedIndex = 0;
-    }
-    openModal(el.writeModal);
-    setTimeout(() => {
-      if (!isAdmin()) {
-        el.postAuthorInput.focus();
-      } else {
-        el.postTitleInput.focus();
-      }
-    }, 50);
+  el.openWriteModalBtn.addEventListener('click', openCreateModal);
+
+  el.editPostBtn.addEventListener('click', () => {
+    const post = state.posts.find((p) => p.id === state.selectedPostId);
+    if (post) openEditModal(post);
   });
 
   el.openCategoryModalBtn.addEventListener('click', () => {
@@ -912,13 +1255,7 @@ function bindEvents() {
   });
 
   el.postFileInput.addEventListener('change', (e) => {
-    const file = e.target.files && e.target.files[0];
-    setSelectedFile(file || null);
-  });
-
-  el.clearFileBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    setSelectedFile(null);
+    addSelectedFiles(e.target.files);
   });
 
   el.fileDropZone.addEventListener('dragover', (e) => {
@@ -933,9 +1270,8 @@ function bindEvents() {
   el.fileDropZone.addEventListener('drop', (e) => {
     e.preventDefault();
     el.fileDropZone.classList.remove('dragover');
-    const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (file) {
-      setSelectedFile(file);
+    if (e.dataTransfer && e.dataTransfer.files) {
+      addSelectedFiles(e.dataTransfer.files);
     }
   });
 
